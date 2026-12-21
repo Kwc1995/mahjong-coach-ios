@@ -29,6 +29,7 @@ targets:
         CFBundleDisplayName: 麻将听牌
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations:
