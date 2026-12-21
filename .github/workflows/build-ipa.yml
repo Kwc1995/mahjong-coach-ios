@@ -1,0 +1,44 @@
+name: build-ipa
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Archive (unsigned)
+        run: |
+          set -e
+          xcodebuild archive \
+            -project MahjongCoach.xcodeproj \
+            -scheme MahjongCoach \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/MahjongCoach.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package ipa
+        run: |
+          set -e
+          mkdir -p build/Payload
+          cp -R "build/MahjongCoach.xcarchive/Products/Applications/MahjongCoach.app" build/Payload/
+          cd build
+          zip -qry MahjongCoach-unsigned.ipa Payload
+          unzip -l MahjongCoach-unsigned.ipa | head -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MahjongCoach-unsigned-ipa
+          path: build/MahjongCoach-unsigned.ipa
+          if-no-files-found: error
