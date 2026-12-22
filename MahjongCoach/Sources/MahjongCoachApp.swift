@@ -41,6 +41,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
         webView.scrollView.backgroundColor = .clear
         webView.allowsBackForwardNavigationGestures = false
         view.addSubview(webView)
+        lockZoom()
 
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
@@ -50,6 +51,27 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
         ])
 
         loadLocalPage()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        lockZoom()
+    }
+
+    // 快速连点（连续点两次出牌）不应该触发 Safari 的双击放大。
+    // 页面已有 touch-action: manipulation，这里再从原生滚动视图层面禁止缩放。
+    private func lockZoom() {
+        guard let scrollView = webView?.scrollView else { return }
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 1.0
+        scrollView.pinchGestureRecognizer?.isEnabled = false
+        for recognizer in scrollView.gestureRecognizers ?? [] {
+            if let tap = recognizer as? UITapGestureRecognizer,
+               tap.numberOfTouchesRequired == 1,
+               tap.numberOfTapsRequired >= 2 {
+                tap.isEnabled = false
+            }
+        }
     }
 
     private func loadLocalPage() {
@@ -74,6 +96,10 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         loadLocalPage()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        lockZoom()
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
