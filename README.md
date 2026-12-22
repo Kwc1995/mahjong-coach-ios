@@ -19,5 +19,6 @@
 - 牌面布局用图片自身的宽高撑开，不依赖 CSS `aspect-ratio`，兼容 iOS 14 的 WebKit。
 - 1.2 版把完整的 14 张牌分析放到 Web Worker 后台线程（`engine.js` 同时是 Worker 脚本），并缓存最近的计算结果；点选和快速出牌不再卡在主线程。
 - 1.2 版用 `touch-action: manipulation` + viewport + 原生滚动视图三层限制禁止双击/捏合缩放；Swift 里的 `lockZoom()` 会在页面每次加载完成后执行。
+- 1.3 版增加“好形改良”：先快速显示即时进张，Worker 再在后台补算「摸到后向听不变、但重新切牌能让进张变多」的改良牌。提示信息增加“好形改良”建议，每条打法明细里显示主要改良牌，打出牌后的 13 张视图也会显示改良牌。
 
 修改网页界面或引擎后，在主项目根目录运行 `python scripts/build_offline.py`，再把生成的 `app.html` 重新提交到这里。

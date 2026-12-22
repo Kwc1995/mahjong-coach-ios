@@ -351,6 +351,29 @@ button:focus-visible { outline: 2px solid #3b9ee8; outline-offset: 2px; }
 .tip-divider { flex: 0 0 auto; width: 1px; align-self: stretch; margin: 2px 0; background: #d1e4f2; }
 .tip-waits { flex: 1 1 auto; align-items: flex-start; min-width: 0; }
 .tip-waits .wait-grid { gap: 7px 8px; }
+.improve-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 5px;
+  margin-top: 3px;
+  color: #6c7d92;
+  font-size: 11px;
+  line-height: 1.55;
+}
+.improve-tag {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: #327eb4;
+  background: #d8ecfa;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.6;
+}
+.improve-list { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 5px; min-width: 0; }
+.improve-tile { color: #496783; font-weight: 600; white-space: nowrap; }
+.improve-more { color: #8b9aab; white-space: nowrap; }
 
 /* misc */
 
@@ -965,6 +988,120 @@ button:focus-visible { outline: 2px solid #3b9ee8; outline-offset: 2px; }
     return analyzeCounts(input, visibleValues);
   }
 
+  // -----------------------------------------------------------------------
+  // 改良牌 / 好形：摸到后向听数不变，但重新选择切牌能让进张变多。
+  // 只在向听 1 时补充，按需在 Worker 中调用，不阻塞普通进张结果。
+  // -----------------------------------------------------------------------
+
+  function ukeireStatsFor(hand13, s, base14, visible, ctx) {
+    let typeCount = 0;
+    let remainingTotal = 0;
+    for (let j = 0; j < TILE_COUNT; j += 1) {
+      const remaining = MAX_COPIES - base14[j] - visible[j];
+      if (remaining <= 0) continue;
+      const test = hand13.slice();
+      test[j] += 1;
+      if (shanten14(test, ctx) < s) {
+        typeCount += 1;
+        remainingTotal += remaining;
+      }
+    }
+    return { typeCount, remainingTotal };
+  }
+
+  function bestAfterImprovementDraw(th14, drawnTile, s, baselineTotal, visible, ctx) {
+    let bestTotal = baselineTotal;
+    let bestTypes = 0;
+    for (let j = 0; j < TILE_COUNT; j += 1) {
+      if (th14[j] === 0 || j === drawnTile) continue;
+      const kept = th14.slice();
+      kept[j] -= 1;
+      const keptShanten = shanten13(kept, ctx);
+      if (keptShanten === s) {
+        // 摸到的牌、打出的牌都已经是“已见”，所以剩余枚数相对摸牌后的 14 张 th14 计算。
+        const stats = ukeireStatsFor(kept, s, th14, visible, ctx);
+        if (stats.remainingTotal > bestTotal) {
+          bestTotal = stats.remainingTotal;
+          bestTypes = stats.typeCount;
+        }
+      }
+    }
+    return { bestTotal, bestTypes };
+  }
+
+  function collectImprovements(hand13, s, baselineTotal, originalBeforeDraw, visible, ctx) {
+    const improvements = [];
+    for (let t = 0; t < TILE_COUNT; t += 1) {
+      const remaining = MAX_COPIES - originalBeforeDraw[t] - visible[t];
+      if (remaining <= 0) continue;
+      const th14 = hand13.slice();
+      th14[t] += 1;
+      if (shanten14(th14, ctx) !== s) continue;
+      // bestAfterImprovementDraw 的 base14 应为“摸到 t 之后的 14 张手牌”（打出的牌也要计为已见）。
+      const best = bestAfterImprovementDraw(th14, t, s, baselineTotal, visible, ctx);
+      if (best.bestTotal > baselineTotal) {
+        improvements.push({
+          index: t,
+          label: TILE_NAMES[t],
+          remaining,
+          new_type_count: best.bestTypes,
+          new_remaining_total: best.bestTotal,
+          gain: best.bestTotal - baselineTotal
+        });
+      }
+    }
+    improvements.sort((a, b) => (
+      b.new_remaining_total - a.new_remaining_total
+      || b.remaining - a.remaining
+      || a.index - b.index
+    ));
+    return improvements;
+  }
+
+  function enhanceShanten1(result) {
+    if (!result || result.is_winning || result.shanten !== 1) return null;
+    const original = normaliseCounts(result.counts, "手牌");
+    const visible = result.visible_counts ? normaliseCounts(result.visible_counts, "已见牌") : new Array(TILE_COUNT).fill(0);
+    const ctx = createContext();
+    const s = 1;
+
+    if (result.mode === "draw") {
+      const improvements = collectImprovements(original, s, result.remaining_total, original, visible, ctx);
+      return {
+        mode: "draw",
+        improvements,
+        improvement_type_count: improvements.length,
+        improvement_copies: improvements.reduce((acc, item) => acc + item.remaining, 0)
+      };
+    }
+
+    const optionInfos = [];
+    for (const option of result.options) {
+      if (option.shanten !== s) continue;
+      const hand13 = original.slice();
+      hand13[option.discard] -= 1;
+      const improvements = collectImprovements(hand13, s, option.remaining_total, original, visible, ctx);
+      optionInfos.push({
+        discard: option.discard,
+        improvements,
+        improvement_type_count: improvements.length,
+        improvement_copies: improvements.reduce((acc, item) => acc + item.remaining, 0),
+        improvement_gain: improvements.reduce((acc, item) => acc + item.gain, 0)
+      });
+    }
+    const ranked = optionInfos.slice().sort((a, b) => (
+      b.improvement_copies - a.improvement_copies
+      || b.improvement_type_count - a.improvement_type_count
+      || b.improvement_gain - a.improvement_gain
+      || a.discard - b.discard
+    ));
+    return {
+      mode: "discard",
+      options: optionInfos,
+      best_shape_discard: ranked.length && ranked[0].improvement_copies > 0 ? ranked[0].discard : null
+    };
+  }
+
   return {
     TILE_NAMES,
     TERMINALS_AND_HONORS,
@@ -989,7 +1126,8 @@ button:focus-visible { outline: 2px solid #3b9ee8; outline-offset: 2px; }
     },
     shantenForms: function (counts) { return shantenForms(counts.slice(), createContext()); },
     analyzeCounts,
-    analyzeHand
+    analyzeHand,
+    enhanceShanten1
   };
 });
 
@@ -998,15 +1136,39 @@ button:focus-visible { outline: 2px solid #3b9ee8; outline-offset: 2px; }
 if (typeof document === "undefined" && typeof importScripts === "function" && typeof self !== "undefined") {
   self.onmessage = function (event) {
     const data = event.data || {};
+    let result;
     try {
-      const result = self.MahjongEngine.analyzeCounts(data.counts, data.visible);
-      self.postMessage({ seq: data.seq, key: data.key, result });
+      result = self.MahjongEngine.analyzeCounts(data.counts, data.visible);
     } catch (error) {
       self.postMessage({
         seq: data.seq,
         key: data.key,
+        phase: "error",
         error: error && error.message ? error.message : String(error)
       });
+      return;
+    }
+    const wantsShapes = Boolean(result && !result.is_winning && result.shanten === 1);
+    self.postMessage({
+      seq: data.seq,
+      key: data.key,
+      phase: "quick",
+      done: !wantsShapes,
+      result
+    });
+    if (wantsShapes) {
+      try {
+        const shapes = self.MahjongEngine.enhanceShanten1(result);
+        self.postMessage({ seq: data.seq, key: data.key, phase: "shapes", shapes });
+      } catch (error) {
+        self.postMessage({
+          seq: data.seq,
+          key: data.key,
+          phase: "shapes",
+          shapes: null,
+          error: error && error.message ? error.message : String(error)
+        });
+      }
     }
   };
 }
@@ -1573,6 +1735,120 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     return analyzeCounts(input, visibleValues);
   }
 
+  // -----------------------------------------------------------------------
+  // 改良牌 / 好形：摸到后向听数不变，但重新选择切牌能让进张变多。
+  // 只在向听 1 时补充，按需在 Worker 中调用，不阻塞普通进张结果。
+  // -----------------------------------------------------------------------
+
+  function ukeireStatsFor(hand13, s, base14, visible, ctx) {
+    let typeCount = 0;
+    let remainingTotal = 0;
+    for (let j = 0; j < TILE_COUNT; j += 1) {
+      const remaining = MAX_COPIES - base14[j] - visible[j];
+      if (remaining <= 0) continue;
+      const test = hand13.slice();
+      test[j] += 1;
+      if (shanten14(test, ctx) < s) {
+        typeCount += 1;
+        remainingTotal += remaining;
+      }
+    }
+    return { typeCount, remainingTotal };
+  }
+
+  function bestAfterImprovementDraw(th14, drawnTile, s, baselineTotal, visible, ctx) {
+    let bestTotal = baselineTotal;
+    let bestTypes = 0;
+    for (let j = 0; j < TILE_COUNT; j += 1) {
+      if (th14[j] === 0 || j === drawnTile) continue;
+      const kept = th14.slice();
+      kept[j] -= 1;
+      const keptShanten = shanten13(kept, ctx);
+      if (keptShanten === s) {
+        // 摸到的牌、打出的牌都已经是“已见”，所以剩余枚数相对摸牌后的 14 张 th14 计算。
+        const stats = ukeireStatsFor(kept, s, th14, visible, ctx);
+        if (stats.remainingTotal > bestTotal) {
+          bestTotal = stats.remainingTotal;
+          bestTypes = stats.typeCount;
+        }
+      }
+    }
+    return { bestTotal, bestTypes };
+  }
+
+  function collectImprovements(hand13, s, baselineTotal, originalBeforeDraw, visible, ctx) {
+    const improvements = [];
+    for (let t = 0; t < TILE_COUNT; t += 1) {
+      const remaining = MAX_COPIES - originalBeforeDraw[t] - visible[t];
+      if (remaining <= 0) continue;
+      const th14 = hand13.slice();
+      th14[t] += 1;
+      if (shanten14(th14, ctx) !== s) continue;
+      // bestAfterImprovementDraw 的 base14 应为“摸到 t 之后的 14 张手牌”（打出的牌也要计为已见）。
+      const best = bestAfterImprovementDraw(th14, t, s, baselineTotal, visible, ctx);
+      if (best.bestTotal > baselineTotal) {
+        improvements.push({
+          index: t,
+          label: TILE_NAMES[t],
+          remaining,
+          new_type_count: best.bestTypes,
+          new_remaining_total: best.bestTotal,
+          gain: best.bestTotal - baselineTotal
+        });
+      }
+    }
+    improvements.sort((a, b) => (
+      b.new_remaining_total - a.new_remaining_total
+      || b.remaining - a.remaining
+      || a.index - b.index
+    ));
+    return improvements;
+  }
+
+  function enhanceShanten1(result) {
+    if (!result || result.is_winning || result.shanten !== 1) return null;
+    const original = normaliseCounts(result.counts, "手牌");
+    const visible = result.visible_counts ? normaliseCounts(result.visible_counts, "已见牌") : new Array(TILE_COUNT).fill(0);
+    const ctx = createContext();
+    const s = 1;
+
+    if (result.mode === "draw") {
+      const improvements = collectImprovements(original, s, result.remaining_total, original, visible, ctx);
+      return {
+        mode: "draw",
+        improvements,
+        improvement_type_count: improvements.length,
+        improvement_copies: improvements.reduce((acc, item) => acc + item.remaining, 0)
+      };
+    }
+
+    const optionInfos = [];
+    for (const option of result.options) {
+      if (option.shanten !== s) continue;
+      const hand13 = original.slice();
+      hand13[option.discard] -= 1;
+      const improvements = collectImprovements(hand13, s, option.remaining_total, original, visible, ctx);
+      optionInfos.push({
+        discard: option.discard,
+        improvements,
+        improvement_type_count: improvements.length,
+        improvement_copies: improvements.reduce((acc, item) => acc + item.remaining, 0),
+        improvement_gain: improvements.reduce((acc, item) => acc + item.gain, 0)
+      });
+    }
+    const ranked = optionInfos.slice().sort((a, b) => (
+      b.improvement_copies - a.improvement_copies
+      || b.improvement_type_count - a.improvement_type_count
+      || b.improvement_gain - a.improvement_gain
+      || a.discard - b.discard
+    ));
+    return {
+      mode: "discard",
+      options: optionInfos,
+      best_shape_discard: ranked.length && ranked[0].improvement_copies > 0 ? ranked[0].discard : null
+    };
+  }
+
   return {
     TILE_NAMES,
     TERMINALS_AND_HONORS,
@@ -1597,7 +1873,8 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     },
     shantenForms: function (counts) { return shantenForms(counts.slice(), createContext()); },
     analyzeCounts,
-    analyzeHand
+    analyzeHand,
+    enhanceShanten1
   };
 });
 
@@ -1606,15 +1883,39 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
 if (typeof document === "undefined" && typeof importScripts === "function" && typeof self !== "undefined") {
   self.onmessage = function (event) {
     const data = event.data || {};
+    let result;
     try {
-      const result = self.MahjongEngine.analyzeCounts(data.counts, data.visible);
-      self.postMessage({ seq: data.seq, key: data.key, result });
+      result = self.MahjongEngine.analyzeCounts(data.counts, data.visible);
     } catch (error) {
       self.postMessage({
         seq: data.seq,
         key: data.key,
+        phase: "error",
         error: error && error.message ? error.message : String(error)
       });
+      return;
+    }
+    const wantsShapes = Boolean(result && !result.is_winning && result.shanten === 1);
+    self.postMessage({
+      seq: data.seq,
+      key: data.key,
+      phase: "quick",
+      done: !wantsShapes,
+      result
+    });
+    if (wantsShapes) {
+      try {
+        const shapes = self.MahjongEngine.enhanceShanten1(result);
+        self.postMessage({ seq: data.seq, key: data.key, phase: "shapes", shapes });
+      } catch (error) {
+        self.postMessage({
+          seq: data.seq,
+          key: data.key,
+          phase: "shapes",
+          shapes: null,
+          error: error && error.message ? error.message : String(error)
+        });
+      }
     }
   };
 }
@@ -1682,7 +1983,8 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     requestSeq: 0,
     error: null,
     notice: null,
-    lastDiscardLabel: null
+    lastDiscardLabel: null,
+    enhancing: false
   };
   let autoTimer = null;
   let noticeTimer = null;
@@ -1842,6 +2144,8 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
       status = state.notice;
     } else if (state.loading) {
       status = "正在计算…";
+    } else if (state.enhancing) {
+      status = "正在补算好形改良…";
     } else if (total === 0) {
       status = "";
     } else if (total < 13) {
@@ -1881,6 +2185,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     }
     state.notice = null;
     state.error = null;
+    state.enhancing = false;
 
     const total = sumCounts(state.counts);
     if (total !== 13 && total !== 14) {
@@ -1915,6 +2220,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     if (seq !== state.requestSeq) return;
     const raw = error && error.message ? error.message : "";
     state.loading = false;
+    state.enhancing = false;
     state.result = null;
     state.error = raw || "计算出错，请重试。";
     renderEmptyState();
@@ -1927,6 +2233,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
       if (!window.MahjongEngine) throw new Error("计算引擎没有加载，请刷新页面重试。");
       const key = state.counts.join("");
       const data = window.MahjongEngine.analyzeCounts(state.counts);
+      state.enhancing = false;
       cacheResult(key, data);
       applyAnalysisResult(seq, data);
     } catch (error) {
@@ -1967,7 +2274,37 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     try { worker.terminate(); } catch (_error) { /* 忽略 */ }
     analysisWorker = null;
     analysisWorkerBusy = false;
-    if (state.loading) runAnalysisSynchronously(state.requestSeq);
+    if (state.loading) {
+      runAnalysisSynchronously(state.requestSeq);
+    } else if (state.enhancing) {
+      state.enhancing = false;
+      updateUI();
+    }
+  }
+
+  function applyShapes(seq, key, shapes) {
+    if (seq !== state.requestSeq || !state.result || !shapes) return;
+    const data = state.result;
+    if (data.mode === "discard" && shapes.mode === "discard") {
+      for (const info of shapes.options || []) {
+        const option = data.options.find((item) => item.discard === info.discard);
+        if (!option) continue;
+        option.improvements = info.improvements;
+        option.improvement_type_count = info.improvement_type_count;
+        option.improvement_copies = info.improvement_copies;
+        option.improvement_gain = info.improvement_gain;
+      }
+      data.best_shape_discard = shapes.best_shape_discard;
+    } else if (data.mode === "draw" && shapes.mode === "draw") {
+      data.improvements = shapes.improvements;
+      data.improvement_type_count = shapes.improvement_type_count;
+      data.improvement_copies = shapes.improvement_copies;
+    } else {
+      return;
+    }
+    cacheResult(key, data);
+    renderResult();
+    updateUI();
   }
 
   function runAnalysis(seq) {
@@ -1980,6 +2317,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
         analysisWorker = null;
         analysisWorkerBusy = false;
       }
+      state.enhancing = false;
       applyAnalysisResult(seq, cached);
       return;
     }
@@ -1999,14 +2337,35 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
           analysisWorker = worker;
           worker.onmessage = (event) => {
             if (analysisWorker !== worker) return;
-            analysisWorkerBusy = false;
             const message = event.data || {};
-            if (message.result && message.key) cacheResult(message.key, message.result);
+            if (message.phase === "quick") {
+              if (message.done) analysisWorkerBusy = false;
+              if (message.result && message.key && message.done) cacheResult(message.key, message.result);
+              if (message.seq !== state.requestSeq) return;
+              state.enhancing = !message.done;
+              applyAnalysisResult(message.seq, message.result);
+              return;
+            }
+            if (message.phase === "shapes") {
+              analysisWorkerBusy = false;
+              if (message.seq !== state.requestSeq) return;
+              state.enhancing = false;
+              if (message.shapes && message.key) applyShapes(message.seq, message.key, message.shapes);
+              else updateUI();
+              return;
+            }
+            analysisWorkerBusy = false;
+            state.enhancing = false;
             if (message.error) {
               if (message.seq === state.requestSeq) applyAnalysisError(message.seq, new Error(message.error));
               return;
             }
-            if (message.result) applyAnalysisResult(message.seq, message.result);
+            if (message.result) {
+              if (message.key) cacheResult(message.key, message.result);
+              applyAnalysisResult(message.seq, message.result);
+            } else {
+              updateUI();
+            }
           };
           worker.onerror = () => fallBackFromWorker(worker);
         }
@@ -2031,6 +2390,17 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     return `<div class="wait-grid">${tiles.map((tile) => miniItemHtml(tile.index, `剩${tile.remaining}张`)).join("")}</div>`;
   }
 
+  function improvementLineHtml(improvements, limit = 6) {
+    if (!improvements || !improvements.length) return "";
+    const shown = improvements.slice(0, limit).map((item) => (
+      `<span class="improve-tile" title="摸到后进张变为${item.new_type_count}种，共剩${item.new_remaining_total}张">${escapeHtml(item.label)}</span>`
+    )).join("");
+    const tail = improvements.length > limit
+      ? `<span class="improve-more">等 ${improvements.length} 种</span>`
+      : `<span class="improve-more">共 ${improvements.length} 种</span>`;
+    return `<div class="improve-line" title="摸到这些牌不会马上进听，但重新选择切牌后能让进张变多"><span class="improve-tag">改良</span><span class="improve-list">${shown}${tail}</span></div>`;
+  }
+
   function tipsListHtml(rows, isTenpai) {
     const label = isTenpai ? "听" : "进张";
     return `<div class="tip-list">${rows.map((option) => {
@@ -2049,6 +2419,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
         '<span class="tip-part tip-waits">',
         `<span class="part-label">${label}</span>`,
         `<span class="wait-grid">${waits}</span>`,
+        improvementLineHtml(option.improvements),
         "</span>",
         "</div>"
       ].join("");
@@ -2073,7 +2444,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
     ].join("");
   }
 
-  function buildAdviceHtml(options, isTenpai) {
+  function buildAdviceHtml(options, isTenpai, bestShapeDiscard) {
     const minShanten = options[0].shanten;
     const fastest = options.filter((option) => option.shanten === minShanten);
     const rows = [];
@@ -2101,6 +2472,17 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
         `<span class="advice-verb">打</span>${discardButtonsHtml(bestTied)}`,
         `进张 ${best.type_count} 种，共剩 ${best.remaining_total} 张`
       ));
+    }
+
+    if (bestShapeDiscard !== null && bestShapeDiscard !== undefined) {
+      const shapeOption = fastest.find((option) => option.discard === bestShapeDiscard);
+      if (shapeOption && shapeOption.improvement_type_count > 0) {
+        rows.push(adviceRowHtml(
+          "好形改良",
+          `<span class="advice-verb">打</span>${discardButtonsHtml([shapeOption])}`,
+          `可改良 ${shapeOption.improvement_type_count} 种 / ${shapeOption.improvement_copies} 张（向听不变）`
+        ));
+      }
     }
 
     const pool = options
@@ -2161,7 +2543,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
           ? `还差 ${data.shanten} 步听牌 · ${data.type_count} 种有效进张，共剩 ${data.remaining_total} 张`
           : `还差 ${data.shanten} 步听牌 · 暂时没有可用的进张`;
       }
-      block = `<div class="result-tiles"><div class="chips-caption">${isTenpai ? "听牌" : "进张"}</div>${miniGridHtml(data.tiles)}</div>`;
+      block = `<div class="result-tiles"><div class="chips-caption">${isTenpai ? "听牌" : "进张"}</div>${miniGridHtml(data.tiles)}${improvementLineHtml(data.improvements, 8)}</div>`;
     } else if (isWin) {
       kicker = "当前手牌";
       titleHtml = "已经和牌";
@@ -2175,7 +2557,7 @@ if (typeof document === "undefined" && typeof importScripts === "function" && ty
       isTips = true;
       titleHtml = "";
       sub = "";
-      block = buildAdviceHtml(data.options, isTenpai) + tipsListHtml(rows, isTenpai);
+      block = buildAdviceHtml(data.options, isTenpai, data.best_shape_discard) + tipsListHtml(rows, isTenpai);
     }
 
     els.resultCard.hidden = false;
